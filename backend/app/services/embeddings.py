@@ -4,7 +4,7 @@ from google import genai
 from google.genai import types
 from app.core.config import settings
 
-client = genai.Client(api_key=settings.GEMINI_API_KEY)
+client = genai.Client(api_key=settings.GEMINI_API_KEY, http_options=types.HttpOptions(timeout=20_000))
 EMBEDDING_MODEL = "gemini-embedding-001"
 EMBEDDING_DIM = 768
 

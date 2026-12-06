@@ -5,14 +5,17 @@ from app.core.config import settings
 
 
 def _configure_connection(conn):
+    conn.execute("SET search_path TO public, extensions")
     register_vector(conn)
+    conn.commit()
 
 
 pool = ConnectionPool(
     conninfo=settings.DATABASE_URL,
     min_size=1,
     max_size=5,
-    kwargs={"prepare_threshold": None},
+    timeout=5,
+    kwargs={"prepare_threshold": None, "connect_timeout": 5},
     configure=_configure_connection,
     open=False,
 )

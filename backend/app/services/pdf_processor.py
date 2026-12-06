@@ -1,74 +1,54 @@
 import re
-from typing import List, Dict, Any
-import fitz  # PyMuPDF
+from typing import Any
+
+import fitz
+
+MAX_PAGES = 120
+MAX_CHUNKS = 400
+
+
+class PdfLimitError(ValueError):
+    pass
 
 
 def clean_text(text: str) -> str:
-    # Collapse excessive newlines and spaces while keeping paragraph structure readable
     text = re.sub(r"\n{3,}", "\n\n", text)
-    text = re.sub(r"[ \t]{2,}", " ", text)
-    return text.strip()
+    return re.sub(r"[ \t]{2,}", " ", text).replace("\x00", "").strip()
 
 
-def split_text_with_overlap(text: str, chunk_size: int = 800, chunk_overlap: int = 150) -> List[str]:
-    if len(text) <= chunk_size:
-        return [text] if text.strip() else []
-
+def split_text_with_overlap(text: str, chunk_size: int = 800, chunk_overlap: int = 150) -> list[str]:
+    if chunk_size <= 0 or not 0 <= chunk_overlap < chunk_size:
+        raise ValueError("Chunk overlap must be smaller than the positive chunk size.")
     chunks = []
     start = 0
-    text_len = len(text)
-
-    while start < text_len:
-        end = min(start + chunk_size, text_len)
-
-        # Try not to cut mid-word if we aren't at the end of the text
-        if end < text_len:
+    while start < len(text):
+        end = min(start + chunk_size, len(text))
+        if end < len(text):
             last_space = text.rfind(" ", start, end)
-            if last_space > start + (chunk_size // 2):
+            if last_space > start + max(chunk_size // 2, chunk_overlap):
                 end = last_space
-
         chunk = text[start:end].strip()
         if chunk:
             chunks.append(chunk)
-
-        if end >= text_len:
+        if end == len(text):
             break
-
         start = end - chunk_overlap
-
     return chunks
 
 
-def extract_and_chunk_pdf(file_bytes: bytes, chunk_size: int = 800, chunk_overlap: int = 150) -> Dict[str, Any]:
-    doc = fitz.open(stream=file_bytes, filetype="pdf")
-    page_count = len(doc)
-    all_chunks = []
-    global_chunk_index = 0
-
-    for page_idx in range(page_count):
-        page = doc[page_idx]
-        raw_text = page.get_text("text")
-        cleaned = clean_text(raw_text)
-
-        if not cleaned:
-            continue
-
-        page_chunks = split_text_with_overlap(
-            cleaned, chunk_size=chunk_size, chunk_overlap=chunk_overlap
-        )
-
-        for chunk_text in page_chunks:
-            all_chunks.append(
-                {
-                    "page_number": page_idx + 1,
-                    "chunk_index": global_chunk_index,
-                    "content": chunk_text,
-                }
-            )
-            global_chunk_index += 1
-
-    doc.close()
-    return {
-        "page_count": page_count,
-        "chunks": all_chunks,
-    }
+def extract_and_chunk_pdf(file_bytes: bytes, chunk_size: int = 800, chunk_overlap: int = 150) -> dict[str, Any]:
+    chunks = []
+    with fitz.open(stream=file_bytes, filetype="pdf") as document:
+        if not document.is_pdf:
+            raise PdfLimitError("Choose a valid PDF file.")
+        if document.needs_pass:
+            raise PdfLimitError("Remove the PDF password before uploading.")
+        page_count = len(document)
+        if page_count > MAX_PAGES:
+            raise PdfLimitError(f"PDFs must be {MAX_PAGES} pages or fewer.")
+        for page_number, page in enumerate(document, start=1):
+            for content in split_text_with_overlap(clean_text(page.get_text("text")), chunk_size, chunk_overlap):
+                if len(chunks) == MAX_CHUNKS:
+                    raise PdfLimitError("This PDF has too much text to index. Split it and try again.")
+                chunks.append({"page_number": page_number, "chunk_index": len(chunks), "content": content})
+    return {"page_count": page_count, "chunks": chunks}
