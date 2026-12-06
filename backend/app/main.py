@@ -46,6 +46,7 @@ app.add_middleware(
     allow_origins=[origin.strip().rstrip("/") for origin in settings.FRONTEND_URL.split(",") if origin.strip()],
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Content-Type", "X-Workspace-Key"],
+    expose_headers=["X-Workspace-Scoped"],
 )
 
 app.include_router(api_router)
@@ -56,6 +57,7 @@ async def disable_workspace_caching(request: Request, call_next):
     response = await call_next(request)
     if request.url.path.startswith("/api/v1/"):
         response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Workspace-Scoped"] = "1"
     return response
 
 

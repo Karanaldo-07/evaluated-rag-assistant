@@ -77,10 +77,20 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const error = await result.json().catch(() => null);
     throw new Error(typeof error?.detail === "string" ? error.detail : "The request could not be completed.");
   }
+  if (result.headers.get("X-Workspace-Scoped") !== "1") {
+    throw new Error("The document service is still updating. Please try again.");
+  }
   return result.json();
 }
 
-export function fetchDocuments(): Promise<DocumentItem[]> {
+export async function fetchDocuments(): Promise<DocumentItem[]> {
+  if (!API_BASE) throw new Error("PDF processing is unavailable on this deployment.");
+  const health = await fetch(`${API_BASE}/health`, { cache: "no-store", signal: AbortSignal.timeout(35_000) })
+    .catch(() => null);
+  const readiness = health?.ok ? await health.json().catch(() => null) : null;
+  if (readiness?.database !== "ready") {
+    throw new Error("The document service is starting or updating. Please try again.");
+  }
   return request("/documents");
 }
 
