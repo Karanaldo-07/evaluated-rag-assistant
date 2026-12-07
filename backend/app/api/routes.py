@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
 from pydantic import BaseModel, Field, StringConstraints
 
 from app.core.database import get_db_conn
-from app.services.embeddings import embed_documents
+from app.services.embeddings import GEMINI_ERRORS, embed_documents, log_gemini_failure
 from app.services.pdf_processor import PdfLimitError, extract_and_chunk_pdf
 from app.services.rag_engine import retrieve_hybrid_chunks, run_evaluated_rag
 
@@ -52,7 +52,11 @@ def upload_document(workspace: Workspace, file: UploadFile = File(...)):
     with get_db_conn() as conn:
         conn.execute("SELECT workspace_hash FROM public.documents LIMIT 0")
 
-    vectors = embed_documents([chunk["content"] for chunk in chunks])
+    try:
+        vectors: list[list[float] | None] = list(embed_documents([chunk["content"] for chunk in chunks]))
+    except GEMINI_ERRORS as error:
+        log_gemini_failure("document embedding", error)
+        vectors = [None] * len(chunks)
 
     with get_db_conn() as conn, conn.cursor() as cur:
         cur.execute(
@@ -81,6 +85,7 @@ def upload_document(workspace: Workspace, file: UploadFile = File(...)):
         "title": title,
         "page_count": pages,
         "chunks_indexed": len(chunks),
+        "index_mode": "keyword" if vectors[0] is None else "hybrid",
         "is_demo": False,
         "created_at": created_at,
     }
@@ -91,14 +96,18 @@ def list_documents(workspace: Workspace):
     with get_db_conn() as conn:
         rows = conn.execute(
             """
-            SELECT id, title, page_count, is_demo, created_at
-            FROM public.documents WHERE workspace_hash = %s
-            ORDER BY created_at DESC, id
+            SELECT d.id, d.title, d.page_count, d.is_demo, d.created_at,
+                EXISTS (SELECT 1 FROM public.document_chunks AS c WHERE c.document_id = d.id AND c.embedding IS NOT NULL)
+            FROM public.documents AS d WHERE d.workspace_hash = %s
+            ORDER BY d.created_at DESC, d.id
             """,
             (workspace,),
         ).fetchall()
     return [
-        {"id": row[0], "title": row[1], "page_count": row[2], "is_demo": row[3], "created_at": row[4]}
+        {
+            "id": row[0], "title": row[1], "page_count": row[2], "is_demo": row[3], "created_at": row[4],
+            "index_mode": "hybrid" if row[5] else "keyword",
+        }
         for row in rows
     ]
 
@@ -117,9 +126,11 @@ def delete_document(document_id: UUID, workspace: Workspace):
 
 @router.post("/search/test")
 def test_hybrid_search(payload: ChatQueryRequest, workspace: Workspace):
+    chunks, mode = retrieve_hybrid_chunks(str(payload.document_id), payload.query, payload.top_k, workspace)
     return {
         "query": payload.query,
-        "matches": retrieve_hybrid_chunks(str(payload.document_id), payload.query, payload.top_k, workspace),
+        "matches": chunks,
+        "search_mode": mode,
     }
 
 

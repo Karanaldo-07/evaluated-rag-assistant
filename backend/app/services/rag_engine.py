@@ -3,14 +3,12 @@ import time
 from typing import List, Dict, Any, Type, TypeVar
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
-from google import genai
 from google.genai import types
 from google.genai.errors import APIError
 from app.core.config import settings
 from app.core.database import get_db_conn
-from app.services.embeddings import embed_query
+from app.services.embeddings import GEMINI_ERRORS, GeminiResponseError, embed_query, gemini_models, log_gemini_failure
 
-client = genai.Client(api_key=settings.GEMINI_API_KEY, http_options=types.HttpOptions(timeout=25_000))
 FALLBACK_MODELS = list(dict.fromkeys(model.strip() for model in settings.GEMINI_MODELS.split(",") if model.strip()))
 ResponseSchema = TypeVar("ResponseSchema", bound=BaseModel)
 
@@ -54,7 +52,7 @@ def _call_with_resilience(
     for model_name in FALLBACK_MODELS:
         for attempt in range(2):
             try:
-                response = client.models.generate_content(
+                response = gemini_models().generate_content(
                     model=model_name,
                     contents=contents,
                     config=types.GenerateContentConfig(
@@ -78,28 +76,21 @@ def _call_with_resilience(
 
     if last_error:
         raise last_error
-    raise HTTPException(503, "The AI service did not return a usable response. Please try again.")
+    raise GeminiResponseError("The AI service did not return a usable response.")
 
 
-def retrieve_hybrid_chunks(document_id: str, query: str, top_k: int, workspace: str) -> List[Dict[str, Any]]:
+def _search_chunks(document_id: str, query: str, top_k: int, workspace: str, vector=None) -> List[Dict[str, Any]]:
     with get_db_conn() as conn:
-        match = conn.execute(
-            "SELECT 1 FROM public.documents WHERE id = %s AND workspace_hash = %s",
-            (document_id, workspace),
-        ).fetchone()
-    if not match:
-        raise HTTPException(404, "Document not found.")
-    query_vec = embed_query(query)
-    with get_db_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT id, page_number, chunk_index, content, rrf_score
-                FROM public.verirag_search_chunks(%s, %s, %s::vector, %s, %s);
-                """,
-                (document_id, query, query_vec, top_k, workspace),
-            )
-            rows = cur.fetchall()
+        if vector is None:
+            rows = conn.execute(
+                "SELECT * FROM public.verirag_keyword_chunks(%s, %s, %s, %s)",
+                (document_id, query, top_k, workspace),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM public.verirag_search_chunks(%s, %s, %s::vector, %s, %s)",
+                (document_id, query, vector, top_k, workspace),
+            ).fetchall()
 
     return [
         {
@@ -111,6 +102,31 @@ def retrieve_hybrid_chunks(document_id: str, query: str, top_k: int, workspace: 
         }
         for r in rows
     ]
+
+
+def retrieve_hybrid_chunks(
+    document_id: str, query: str, top_k: int, workspace: str,
+) -> tuple[List[Dict[str, Any]], str]:
+    with get_db_conn() as conn:
+        document = conn.execute(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM public.document_chunks AS c WHERE c.document_id = d.id AND c.embedding IS NOT NULL
+            )
+            FROM public.documents AS d WHERE d.id = %s AND d.workspace_hash = %s
+            """,
+            (document_id, workspace),
+        ).fetchone()
+    if not document:
+        raise HTTPException(404, "Document not found.")
+    if document[0]:
+        try:
+            vector = embed_query(query)
+        except GEMINI_ERRORS as error:
+            log_gemini_failure("query embedding", error)
+        else:
+            return _search_chunks(document_id, query, top_k, workspace, vector), "hybrid"
+    return _search_chunks(document_id, query, top_k, workspace), "keyword"
 
 
 def generate_grounded_answer(query: str, chunks: List[Dict[str, Any]]) -> tuple[GeneratedAnswerSchema, str]:
@@ -164,72 +180,104 @@ def evaluate_faithfulness(answer: str, chunks: List[Dict[str, Any]]) -> tuple[Fa
     )
 
 
-def run_evaluated_rag(document_id: str, query: str, top_k: int, workspace: str) -> Dict[str, Any]:
-    t0 = time.perf_counter()
-
-    # 1. Hybrid Retrieval (Vector + Full-Text RRF)
-    chunks = retrieve_hybrid_chunks(document_id, query, top_k, workspace)
-    t_retrieval = time.perf_counter()
-
-    if not chunks:
-        return {
-            "answer": "No relevant text sections were found in this document for your query.",
-            "is_answerable": False,
-            "citations": [],
-            "retrieved_chunks": [],
-            "evaluation": {
-                "faithfulness_score": None,
-                "supported_claims": 0,
-                "total_claims": 0,
-                "verdict": "No chunks retrieved; safe refusal returned.",
-            },
-            "metrics": {
-                "model_used": "none",
-                "retrieval_ms": round((t_retrieval - t0) * 1000, 1),
-                "generation_ms": 0.0,
-                "evaluation_ms": 0.0,
-                "total_ms": round((t_retrieval - t0) * 1000, 1),
-            },
-        }
-
-    # 2. Grounded Answer Generation
-    gen_result, gen_model = generate_grounded_answer(query=query, chunks=chunks)
-    t_generation = time.perf_counter()
-
-    # 3. Faithfulness Verification Judge
-    eval_result, eval_model = evaluate_faithfulness(answer=gen_result.answer, chunks=chunks)
-    t_eval = time.perf_counter()
-
-    supported = min(eval_result.supported_claims, eval_result.total_claims)
-    score = round(supported / eval_result.total_claims, 2) if eval_result.total_claims else None
+def _verified_citations(generated: GeneratedAnswerSchema, chunks: List[Dict[str, Any]]) -> list[dict]:
     chunks_by_location = {(chunk["page_number"], chunk["chunk_index"]): chunk for chunk in chunks}
-    valid_citations = []
-    seen_citations = set()
-    for citation in gen_result.citations:
+    citations = []
+    seen = set()
+    for citation in generated.citations:
         location = (citation.page_number, citation.chunk_index)
         quote = " ".join(citation.quote.split())
         chunk = chunks_by_location.get(location)
         citation_key = (*location, quote)
-        if quote and chunk and quote in " ".join(chunk["content"].split()) and citation_key not in seen_citations:
-            valid_citations.append(citation.model_dump())
-            seen_citations.add(citation_key)
+        if quote and chunk and quote in " ".join(chunk["content"].split()) and citation_key not in seen:
+            citations.append(citation.model_dump())
+            seen.add(citation_key)
+    return citations
 
+
+def _passage_result(chunks: List[Dict[str, Any]]) -> tuple[str, list[dict]]:
+    citations = []
+    seen = set()
+    for chunk in chunks:
+        quote = " ".join(chunk["content"].split())
+        if quote in seen:
+            continue
+        seen.add(quote)
+        citations.append({
+            "page_number": chunk["page_number"],
+            "chunk_index": chunk["chunk_index"],
+            "quote": quote,
+        })
+        if len(citations) == 3:
+            break
+    answer = (
+        "These passages contain terms from your question."
+        if citations else "No passages matched your search. Try a specific term from the document."
+    )
+    return answer, citations
+
+
+def run_evaluated_rag(document_id: str, query: str, top_k: int, workspace: str) -> Dict[str, Any]:
+    started = time.perf_counter()
+    chunks, search_mode = retrieve_hybrid_chunks(document_id, query, top_k, workspace)
+    retrieval_done = time.perf_counter()
+    generation_done = retrieval_done
+    generated = evaluation = None
+    model = "none"
+    answer_mode = "generated"
+    verdict = "No passages were found to evaluate."
+
+    if chunks and search_mode == "hybrid":
+        try:
+            generated, model = generate_grounded_answer(query, chunks)
+        except GEMINI_ERRORS as error:
+            log_gemini_failure("answer generation", error)
+            chunks = _search_chunks(document_id, query, top_k, workspace)
+            search_mode = "keyword"
+        generation_done = time.perf_counter()
+
+    if generated:
+        answer = generated.answer
+        citations = _verified_citations(generated, chunks)
+        is_answerable = generated.is_answerable
+        try:
+            evaluation, eval_model = evaluate_faithfulness(answer, chunks)
+            model = f"gen:{model} | eval:{eval_model}"
+            verdict = evaluation.verdict
+        except GEMINI_ERRORS as error:
+            log_gemini_failure("claim evaluation", error)
+            verdict = "AI claim evaluation was unavailable for this answer."
+    elif search_mode == "keyword":
+        answer_mode = "passages"
+        answer, citations = _passage_result(chunks)
+        is_answerable = False
+        verdict = "Keyword search returned verbatim excerpts. AI claim evaluation was skipped."
+    else:
+        answer = "No relevant text sections were found in this document for your query."
+        citations = []
+        is_answerable = False
+
+    finished = time.perf_counter()
+    total_claims = evaluation.total_claims if evaluation else 0
+    supported_claims = min(evaluation.supported_claims, total_claims) if evaluation else 0
     return {
-        "answer": gen_result.answer,
-        "is_answerable": gen_result.is_answerable,
-        "citations": valid_citations,
+        "answer": answer,
+        "answer_mode": answer_mode,
+        "search_mode": search_mode,
+        "is_answerable": is_answerable,
+        "citations": citations,
         "retrieved_chunks": chunks,
         "evaluation": {
-            "faithfulness_score": score,
-            "supported_claims": supported,
-            "total_claims": eval_result.total_claims,
-            "verdict": eval_result.verdict,
+            "faithfulness_score": round(supported_claims / total_claims, 2) if total_claims else None,
+            "supported_claims": supported_claims,
+            "total_claims": total_claims,
+            "verdict": verdict,
         },
         "metrics": {
-            "model_used": f"gen:{gen_model} | eval:{eval_model}",
-            "retrieval_ms": round((t_retrieval - t0) * 1000, 1),
-            "generation_ms": round((t_generation - t_retrieval) * 1000, 1),
-            "evaluation_ms": round((t_eval - t_generation) * 1000, 1),
-            "total_ms": round((t_eval - t0) * 1000, 1),
+            "model_used": model,
+            "retrieval_ms": round((retrieval_done - started) * 1000, 1),
+            "generation_ms": round((generation_done - retrieval_done) * 1000, 1),
+            "evaluation_ms": round((finished - generation_done) * 1000, 1) if generated else 0.0,
+            "total_ms": round((finished - started) * 1000, 1),
         },
     }

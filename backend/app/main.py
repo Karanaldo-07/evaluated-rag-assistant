@@ -17,11 +17,16 @@ logger = logging.getLogger(__name__)
 
 
 def migrate_database():
-    migration = Path(__file__).resolve().parents[1] / "migrations" / "001_verirag.sql"
+    directory = Path(__file__).resolve().parents[1] / "migrations"
+    migrations = [
+        ("public.verirag_search_chunks", "001_verirag.sql"),
+        ("public.verirag_keyword_chunks", "002_keyword_fallback.sql"),
+    ]
     with connect(settings.DATABASE_URL, autocommit=True, connect_timeout=10) as conn:
-        applied = conn.execute("SELECT to_regproc('public.verirag_search_chunks') IS NOT NULL").fetchone()[0]
-        if not applied:
-            conn.execute(migration.read_text(encoding="utf-8"))
+        for marker, filename in migrations:
+            applied = conn.execute("SELECT to_regproc(%s) IS NOT NULL", (marker,)).fetchone()[0]
+            if not applied:
+                conn.execute((directory / filename).read_text(encoding="utf-8"))
 
 
 @asynccontextmanager
@@ -72,7 +77,8 @@ def health_check():
                     NULL::uuid, ''::text, NULL::vector, 1, NULL::text
                 ) LIMIT 0
             """)
-        return {"status": "healthy", "database": "ready"}
+            conn.execute("SELECT * FROM public.verirag_keyword_chunks(NULL::uuid, '', 1, NULL::text) LIMIT 0")
+        return {"status": "healthy", "database": "ready", "keyword_search": "ready"}
     except (Error, PoolTimeout):
         return JSONResponse({"status": "unavailable", "database": "not ready"}, status_code=503)
 

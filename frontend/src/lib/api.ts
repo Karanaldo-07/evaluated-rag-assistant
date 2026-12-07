@@ -8,6 +8,7 @@ export interface DocumentItem {
   title: string;
   page_count: number;
   created_at: string;
+  index_mode?: "keyword" | "hybrid";
 }
 
 export interface CitationRef {
@@ -26,6 +27,7 @@ export interface RetrievedChunk {
 
 export interface RagQueryResponse {
   answer: string;
+  answer_mode?: "generated" | "passages";
   is_answerable: boolean;
   citations: CitationRef[];
   retrieved_chunks: RetrievedChunk[];
@@ -85,7 +87,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export async function fetchDocuments(): Promise<DocumentItem[]> {
   if (!API_BASE) throw new Error("PDF processing is unavailable on this deployment.");
-  const health = await fetch(`${API_BASE}/health`, { cache: "no-store", signal: AbortSignal.timeout(35_000) })
+  const health = await fetch(`${API_BASE}/health`, { cache: "no-store", signal: AbortSignal.timeout(60_000) })
     .catch(() => null);
   const readiness = health?.ok ? await health.json().catch(() => null) : null;
   if (readiness?.database !== "ready") {

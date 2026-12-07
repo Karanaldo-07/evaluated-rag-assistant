@@ -8,16 +8,21 @@ from fastapi.testclient import TestClient
 
 from app.core.config import settings
 from app.main import app
+from app.services.embeddings import GeminiResponseError
 from app.services.rag_engine import CitationRef, FaithfulnessEvalSchema, GeneratedAnswerSchema
 
 
 class WorkspacePipelineTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        migration = Path(__file__).resolve().parents[1] / "migrations" / "001_verirag.sql"
+        directory = Path(__file__).resolve().parents[1] / "migrations"
         with psycopg.connect(settings.DATABASE_URL, autocommit=True) as conn:
-            conn.execute(migration.read_text(encoding="utf-8"))
-            conn.execute(migration.read_text(encoding="utf-8"))
+            for _ in range(2):
+                for migration in sorted(directory.glob("*.sql")):
+                    conn.execute(migration.read_text(encoding="utf-8"))
+        context = TestClient(app)
+        cls.client = context.__enter__()
+        cls.addClassCleanup(context.__exit__, None, None, None)
 
     def test_upload_retrieve_evaluate_and_delete_in_one_workspace(self):
         owner = {"X-Workspace-Key": "a" * 64}
@@ -38,9 +43,9 @@ class WorkspacePipelineTest(unittest.TestCase):
             ],
         )
         evaluated = FaithfulnessEvalSchema(total_claims=1, supported_claims=1, verdict="Supported.")
+        client = self.client
 
         with (
-            TestClient(app) as client,
             patch("app.api.routes.embed_documents", return_value=[vector]),
             patch("app.services.rag_engine.embed_query", return_value=vector) as query_embedding,
             patch("app.services.rag_engine.generate_grounded_answer", return_value=(generated, "test")),
@@ -72,11 +77,55 @@ class WorkspacePipelineTest(unittest.TestCase):
                 self.assertEqual(result.status_code, 200, result.text)
                 answer = result.json()
                 self.assertEqual(answer["evaluation"]["faithfulness_score"], 1.0)
+                self.assertEqual(answer["answer_mode"], "generated")
                 self.assertEqual(answer["citations"], [generated.citations[0].model_dump()])
                 self.assertEqual(answer["retrieved_chunks"][0]["content"], sentence)
+                with patch("app.services.rag_engine.embed_query", side_effect=GeminiResponseError()):
+                    fallback = client.post("/api/v1/chat/query", headers=owner, json=body).json()
+                    self.assertEqual(fallback["answer_mode"], "passages")
+                    self.assertEqual(fallback["citations"][0]["quote"], sentence)
             finally:
                 self.assertEqual(client.delete(f"/api/v1/documents/{document_id}", headers=owner).status_code, 200)
                 with psycopg.connect(settings.DATABASE_URL) as conn:
                     self.assertFalse(conn.execute(
                         "SELECT 1 FROM public.document_chunks WHERE document_id = %s", (document_id,)
                     ).fetchone())
+
+    def test_pdf_indexing_and_search_when_gemini_is_unavailable(self):
+        client = self.client
+        owner = {"X-Workspace-Key": "c" * 64}
+        other = {"X-Workspace-Key": "d" * 64}
+        sentence = "The audit report must be filed within three business days."
+        with fitz.open() as pdf:
+            pdf.new_page().insert_text((72, 72), sentence)
+            file_bytes = pdf.tobytes()
+        with (
+            patch("app.api.routes.embed_documents", side_effect=GeminiResponseError()),
+            patch("app.services.rag_engine.embed_query") as embed,
+            patch("app.services.rag_engine.generate_grounded_answer") as generate,
+        ):
+            upload = client.post(
+                "/api/v1/documents/upload", headers=owner,
+                files={"file": ("audit.pdf", file_bytes, "application/pdf")},
+            )
+            self.assertEqual(upload.status_code, 201, upload.text)
+            self.assertEqual(upload.json()["index_mode"], "keyword")
+            doc_id = upload.json()["id"]
+            try:
+                listed = client.get("/api/v1/documents", headers=owner).json()
+                self.assertEqual(next(doc for doc in listed if doc["id"] == doc_id)["index_mode"], "keyword")
+                path = "/api/v1/chat/query"
+                question = {"document_id": doc_id, "query": "When is the audit report deadline?"}
+                self.assertEqual(client.post(path, headers=other, json=question).status_code, 404)
+                response = client.post(path, headers=owner, json=question)
+                self.assertEqual(response.status_code, 200, response.text)
+                result = response.json()
+                self.assertEqual(result["answer_mode"], "passages")
+                self.assertIsNone(result["evaluation"]["faithfulness_score"])
+                self.assertEqual(result["citations"], [{"page_number": 1, "chunk_index": 0, "quote": sentence}])
+                response = client.post(path, headers=owner, json={"document_id": doc_id, "query": "unicorn"})
+                self.assertEqual(response.json()["citations"], [])
+                embed.assert_not_called()
+                generate.assert_not_called()
+            finally:
+                self.assertEqual(client.delete(f"/api/v1/documents/{doc_id}", headers=owner).status_code, 200)

@@ -6,10 +6,10 @@ VeriRAG answers questions about searchable PDFs and shows the passages used to s
 
 ## Local development
 
-Use Node.js 22 and Python 3.10 or newer. The backend requires PostgreSQL with pgvector and a Gemini API key.
+Use Node.js 22 and Python 3.10 or newer. The backend requires PostgreSQL with pgvector. A Gemini API key enables hybrid retrieval, generated answers, and claim evaluation.
 
-1. Copy `backend/.env.example` to `backend/.env`. Set `DATABASE_URL` and `GEMINI_API_KEY`. For Supabase, use the PostgreSQL connection string from **Connect**. The session pooler works on IPv4-only networks. A persistent backend can also use a direct IPv6 connection. [Supabase connection guide](https://supabase.com/docs/guides/database/connecting-to-postgres)
-2. Run [the migration](backend/migrations/001_verirag.sql) as the database owner. In Supabase, run the whole file in the SQL Editor. For local PostgreSQL, run `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backend/migrations/001_verirag.sql` from the repository root with `DATABASE_URL` exported in your shell.
+1. Copy `backend/.env.example` to `backend/.env`. Set `DATABASE_URL` and add `GEMINI_API_KEY` for AI features. For Supabase, use the PostgreSQL connection string from **Connect**. The session pooler works on IPv4-only networks. A persistent backend can also use a direct IPv6 connection. [Supabase connection guide](https://supabase.com/docs/guides/database/connecting-to-postgres)
+2. Run the [initial schema](backend/migrations/001_verirag.sql) and [keyword fallback migration](backend/migrations/002_keyword_fallback.sql) in that order as the database owner. In Supabase, run the files in the SQL Editor. With local PostgreSQL, run `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backend/migrations/001_verirag.sql -f backend/migrations/002_keyword_fallback.sql` from the repository root with `DATABASE_URL` exported.
 3. Install and start the API from `backend`.
 
    ```sh
@@ -26,7 +26,7 @@ Use Node.js 22 and Python 3.10 or newer. The backend requires PostgreSQL with pg
 
 | Component | Configuration |
 | --- | --- |
-| Supabase PostgreSQL | Render applies the initial migration at API startup with its existing database connection. Set `AUTO_MIGRATE=false` and run the migration separately if your runtime database role is restricted. |
+| Supabase PostgreSQL | Render applies pending migrations at API startup using its existing database connection. Set `AUTO_MIGRATE=false` and apply the migrations separately if your runtime database role is restricted. |
 | Render API | Git root directory `backend`. Build command `pip install -r requirements.txt`. Start command `uvicorn app.main:app --host 0.0.0.0 --port "$PORT"`. Health check path `/health`. Set `DATABASE_URL`, `GEMINI_API_KEY`, and `FRONTEND_URL` in Render. Enter frontend origins as comma-separated URLs. |
 | Vercel frontend | Git root directory `frontend`, production branch `main`, framework Next.js. Set `NEXT_PUBLIC_API_URL` to the HTTPS Render service origin. Redeploy when changing this build-time value. |
 
@@ -37,5 +37,6 @@ Verify that the Render health check returns HTTP 200 and database status `ready`
 - PyMuPDF extracts selectable text and creates overlapping passages with page numbers. The API accepts PDFs up to 15 MB, 120 pages, and 400 passages. Image-only and password-protected files require conversion first.
 - Gemini `gemini-embedding-001` produces normalized 768-dimensional vectors. PostgreSQL combines cosine similarity and English full-text search using reciprocal rank fusion. Reindex existing documents before switching embedding models.
 - Gemini returns a structured answer and proposed citations. The server accepts citation quotes that match the cited retrieved passage. A second model call evaluates factual claims against the retrieved text and reports the share it judged supported.
+- When Gemini cannot create embeddings, VeriRAG indexes selectable PDF text for keyword search. Keyword results show verbatim excerpts with page numbers. Re-upload keyword-indexed PDFs after Gemini is restored to enable hybrid retrieval for them.
 - A random browser-local workspace key scopes uploads, queries, and deletion. PostgreSQL stores a hash of the key, document metadata, text passages, and embeddings. Clearing browser storage removes access to that browser's documents. Delete unused documents from the library. Content and questions are sent to Gemini for processing.
 - Rows created before the workspace migration are retained. They have no workspace owner until the database administrator explicitly assigns one or the owner uploads the PDF again. Direct browser roles are denied access to the database tables and search functions.

@@ -36,6 +36,7 @@ export default function Workspace() {
   const active = documents.find((document) => document.id === selected);
   const answer = isDemo ? demoAnswer?.answer : result?.answer;
   const score = result?.evaluation.faithfulness_score;
+  const showingPassages = result?.answer_mode === "passages";
 
   useEffect(() => {
     if (!hasDocumentApi) return;
@@ -221,7 +222,10 @@ export default function Workspace() {
                     <button className="document" type="button" disabled={Boolean(busy)}
                       aria-pressed={document.id === selected} onClick={() => select(document.id)}>
                       <span className="document-icon"><FileText size={18} /></span>
-                      <span className="document-label"><strong>{document.title}</strong><small>{document.page_count} {document.page_count === 1 ? "page" : "pages"}</small></span>
+                      <span className="document-label"><strong>{document.title}</strong><small>
+                        {document.page_count} {document.page_count === 1 ? "page" : "pages"}
+                        {document.index_mode === "keyword" && " · Keyword search"}
+                      </small></span>
                     </button>
                     <button className="delete-button" type="button" disabled={Boolean(busy)}
                       aria-label={`Delete ${document.title}`} onClick={() => remove(document)}><Trash2 size={17} /></button>
@@ -234,7 +238,7 @@ export default function Workspace() {
           <section id="question-panel" className="panel conversation" aria-labelledby="ask-title">
             <div className="panel-heading conversation-heading">
               <div className="section-icon"><Sparkles size={19} /></div>
-              <div><h2 id="ask-title">Ask a question</h2><p>{isDemo ? DEMO_TITLE : active?.title}</p></div>
+              <div><h2 id="ask-title">{active?.index_mode === "keyword" ? "Search this PDF" : "Ask a question"}</h2><p>{isDemo ? DEMO_TITLE : active?.title}</p></div>
               {isDemo && <span className="mode">Sample mode</span>}
             </div>
             <div className="conversation-body">
@@ -254,13 +258,18 @@ export default function Workspace() {
                   <form className="composer" onSubmit={submit}>
                     <label className="sr-only" htmlFor="question">Question about the selected PDF</label>
                     <input id="question" ref={questionInput} value={question} maxLength={1000}
-                      onChange={(event) => setQuestion(event.target.value)} placeholder="Ask about this document…" />
-                    <button type="submit" disabled={question.trim().length < 2 || Boolean(busy)}><Send size={17} /> Ask</button>
+                      onChange={(event) => setQuestion(event.target.value)}
+                      placeholder={active?.index_mode === "keyword" ? "Search by keyword or question…" : "Ask about this document…"} />
+                    <button type="submit" disabled={question.trim().length < 2 || Boolean(busy)}>
+                      <Send size={17} /> {active?.index_mode === "keyword" ? "Search" : "Ask"}
+                    </button>
                   </form>
-                  <div className="prompts">
+                  {active?.index_mode === "keyword" ? (
+                    <p className="prompt-label">Keyword search shows matching text and page numbers.</p>
+                  ) : <div className="prompts">
                     {livePrompts.map((prompt) => <button type="button" disabled={Boolean(busy)} key={prompt}
                       onClick={() => ask(prompt)}><Plus size={14} />{prompt}</button>)}
-                  </div>
+                  </div>}
                 </>
               )}
 
@@ -270,7 +279,7 @@ export default function Workspace() {
               ) : answer ? (
                 <div className="response">
                   <div className="question"><CircleHelp size={17} /> {askedQuestion}</div>
-                  <h3 ref={answerHeading} tabIndex={-1}>{isDemo ? "Sample answer" : "Answer"}</h3>
+                  <h3 ref={answerHeading} tabIndex={-1}>{isDemo ? "Sample answer" : showingPassages ? "Matching passages" : "Answer"}</h3>
                   <p className="answer-text">{answer}</p>
                   {demoAnswer?.quote && (
                     <div className="citation"><span>Page {demoAnswer.page}</span><blockquote>“{demoAnswer.quote}”</blockquote></div>
@@ -278,13 +287,14 @@ export default function Workspace() {
                   {isDemo && <p className="response-note">Prepared example from a fictional policy.</p>}
                   {result && (
                     <>
+                      {showingPassages ? <p className="response-note">{result.evaluation.verdict}</p> :
                       <section className="audit" aria-label="Answer evaluation">
                         <div><strong>{score == null ? "No claims scored" : `${Math.round(score * 100)}% supported`}</strong>
                           <span>{result.evaluation.supported_claims} of {result.evaluation.total_claims} claims · {(result.metrics.total_ms / 1000).toFixed(1)}s</span>
                         </div>
                         <p>{result.evaluation.verdict}</p>
                         {!result.is_answerable && <p>The retrieved passages did not answer this question.</p>}
-                      </section>
+                      </section>}
                       {result.citations.length > 0 && <h4 className="evidence-title">Source citations</h4>}
                       {result.citations.map((citation) => (
                         <div className="citation" key={`${citation.page_number}-${citation.chunk_index}-${citation.quote}`}>
@@ -294,7 +304,7 @@ export default function Workspace() {
                       {result.retrieved_chunks.length > 0 && (
                         <details className="retrieval">
                           <summary>Retrieved passages ({result.retrieved_chunks.length}) <ChevronDown size={17} /></summary>
-                          <p className="response-note">{result.metrics.model_used}</p>
+                          {result.metrics.model_used !== "none" && <p className="response-note">{result.metrics.model_used}</p>}
                           {result.retrieved_chunks.map((chunk) => (
                             <div className="citation" key={chunk.chunk_id}>
                               <span>Page {chunk.page_number} · RRF {chunk.rrf_score.toFixed(4)}</span>
