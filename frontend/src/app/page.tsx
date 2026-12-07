@@ -53,6 +53,17 @@ export default function Workspace() {
   }, []);
 
   useEffect(() => {
+    // Preserve the sample link's intent if it was followed before JavaScript loaded.
+    if (window.location.hash !== "#question-panel") return;
+    const example = demoQuestions[0];
+    const timer = window.setTimeout(() => {
+      setDemoAnswer(example);
+      setAskedQuestion(example.question);
+    });
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
     if (answer) answerHeading.current?.focus({ preventScroll: true });
   }, [answer]);
 
