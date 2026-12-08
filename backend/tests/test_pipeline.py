@@ -134,12 +134,14 @@ class WorkspacePipelineTest(unittest.TestCase):
                 self.assertEqual(response.json()["citations"], [])
                 summary = {"document_id": doc_id, "query": "Summarize!"}
                 self.assertEqual(client.post(path, headers=other, json=summary).status_code, 404)
-                response = client.post(path, headers=owner, json=summary)
-                self.assertEqual(response.status_code, 200, response.text)
-                overview = response.json()
-                self.assertEqual(overview["answer_mode"], "overview")
-                self.assertEqual([citation["page_number"] for citation in overview["citations"]], [1, 3, 5])
-                self.assertIsNone(overview["evaluation"]["faithfulness_score"])
+                for prompt in ("Summarize!", "what is this pdf about", "What’s this document about?"):
+                    with self.subTest(prompt=prompt):
+                        response = client.post(path, headers=owner, json={"document_id": doc_id, "query": prompt})
+                        self.assertEqual(response.status_code, 200, response.text)
+                        overview = response.json()
+                        self.assertEqual(overview["answer_mode"], "overview")
+                        self.assertEqual([citation["page_number"] for citation in overview["citations"]], [1, 3, 5])
+                        self.assertIsNone(overview["evaluation"]["faithfulness_score"])
                 embed.assert_not_called()
                 generate.assert_not_called()
             finally:

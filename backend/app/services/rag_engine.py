@@ -258,10 +258,12 @@ def _passage_result(chunks: List[Dict[str, Any]], *, overview: bool = False) -> 
 
 def run_evaluated_rag(document_id: str, query: str, top_k: int, workspace: str) -> Dict[str, Any]:
     started = time.perf_counter()
-    normalized = " ".join(query.casefold().split()).rstrip(".!?")
+    normalized = " ".join(query.casefold().replace("’", "'").split()).rstrip(".!?")
     overview = bool(re.fullmatch(
         r"(?:please )?(?:summari[sz]e(?: (?:this|the) (?:pdf|document)| the key points)?"
-        r"|(?:summary|overview)(?: of (?:this|the) (?:pdf|document))?)",
+        r"|(?:summary|overview)(?: of (?:this|the) (?:pdf|document))?"
+        r"|what(?: is|'s) (?:this|(?:this|the|my) (?:pdf|document|file)) about"
+        r"|what does (?:this|the|my) (?:pdf|document|file) cover)",
         normalized,
     ))
     chunks, search_mode = retrieve_hybrid_chunks(document_id, query, top_k, workspace, overview=overview)
