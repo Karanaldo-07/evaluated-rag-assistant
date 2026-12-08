@@ -52,10 +52,11 @@ def upload_document(workspace: Workspace, file: UploadFile = File(...)):
     with get_db_conn() as conn:
         conn.execute("SELECT workspace_hash FROM public.documents LIMIT 0")
 
+    embedding_diagnostic = None
     try:
         vectors: list[list[float] | None] = list(embed_documents([chunk["content"] for chunk in chunks]))
     except GEMINI_ERRORS as error:
-        log_gemini_failure("document embedding", error)
+        embedding_diagnostic = log_gemini_failure("document embedding", error)
         vectors = [None] * len(chunks)
 
     with get_db_conn() as conn, conn.cursor() as cur:
@@ -86,6 +87,7 @@ def upload_document(workspace: Workspace, file: UploadFile = File(...)):
         "page_count": pages,
         "chunks_indexed": len(chunks),
         "index_mode": "keyword" if vectors[0] is None else "hybrid",
+        "embedding_diagnostic": embedding_diagnostic,
         "is_demo": False,
         "created_at": created_at,
     }

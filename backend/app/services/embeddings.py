@@ -28,8 +28,45 @@ def gemini_models():
     return client.models
 
 
-def log_gemini_failure(operation: str, error: Exception) -> None:
-    logger.warning("Gemini %s unavailable (%s, status=%s)", operation, type(error).__name__, getattr(error, "code", None))
+def _gemini_failure_reason(error: Exception) -> str:
+    if isinstance(error, httpx.TransportError):
+        return "TRANSPORT_ERROR"
+    if not isinstance(error, APIError):
+        return "KEY_MISSING" if client is None else "NO_USABLE_RESPONSE"
+
+    # Google ErrorInfo can include project and credential metadata. Keep only known reason codes.
+    payload = error.details if isinstance(error.details, dict) else {}
+    provider_error = payload.get("error", payload)
+    details = provider_error.get("details", []) if isinstance(provider_error, dict) else []
+    if isinstance(details, list):
+        for item in details:
+            if isinstance(item, dict) and item.get("reason") in (
+                "API_KEY_INVALID", "API_KEY_EXPIRED", "API_KEY_SERVICE_BLOCKED",
+                "API_KEY_IP_ADDRESS_BLOCKED", "API_KEY_HTTP_REFERRER_BLOCKED",
+                "SERVICE_DISABLED", "BILLING_DISABLED", "CONSUMER_INVALID",
+            ):
+                return item["reason"]
+
+    message = (error.message or "").lower()
+    if "location is not supported" in message or "country is not supported" in message:
+        return "LOCATION_UNSUPPORTED"
+    if "reported as leaked" in message:
+        return "API_KEY_LEAKED"
+    if "api key not valid" in message:
+        return "API_KEY_INVALID"
+    if error.status in ("INVALID_ARGUMENT", "FAILED_PRECONDITION", "UNAUTHENTICATED",
+                        "PERMISSION_DENIED", "NOT_FOUND", "RESOURCE_EXHAUSTED", "UNAVAILABLE"):
+        return error.status
+    return "PROVIDER_ERROR"
+
+
+def log_gemini_failure(operation: str, error: Exception) -> str:
+    reason = _gemini_failure_reason(error)
+    logger.warning(
+        "Gemini %s unavailable (%s, status=%s, reason=%s)",
+        operation, type(error).__name__, getattr(error, "code", None), reason,
+    )
+    return reason
 
 
 def _l2_normalize(vec: List[float]) -> List[float]:

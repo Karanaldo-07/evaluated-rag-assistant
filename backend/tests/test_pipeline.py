@@ -5,6 +5,7 @@ from unittest.mock import patch
 import fitz
 import psycopg
 from fastapi.testclient import TestClient
+from google.genai.errors import APIError
 
 from app.core.config import settings
 from app.main import app
@@ -106,8 +107,14 @@ class WorkspacePipelineTest(unittest.TestCase):
             ]:
                 pdf.new_page().insert_text((72, 72), passage)
             file_bytes = pdf.tobytes()
+        rejected_key = APIError.__new__(APIError)
+        rejected_key.code = 400
+        rejected_key.status = "INVALID_ARGUMENT"
+        rejected_key.details = {"error": {"details": [
+            {"reason": "API_KEY_INVALID", "metadata": {"credential": "private-fixture-value"}}
+        ]}}
         with (
-            patch("app.api.routes.embed_documents", side_effect=GeminiResponseError()),
+            patch("app.api.routes.embed_documents", side_effect=rejected_key),
             patch("app.services.rag_engine.embed_query") as embed,
             patch("app.services.rag_engine.generate_grounded_answer") as generate,
         ):
@@ -117,6 +124,8 @@ class WorkspacePipelineTest(unittest.TestCase):
             )
             self.assertEqual(upload.status_code, 201, upload.text)
             self.assertEqual(upload.json()["index_mode"], "keyword")
+            self.assertEqual(upload.json()["embedding_diagnostic"], "API_KEY_INVALID")
+            self.assertNotIn("private-fixture-value", upload.text)
             doc_id = upload.json()["id"]
             try:
                 listed = client.get("/api/v1/documents", headers=owner).json()
