@@ -2,14 +2,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import fitz
+import pymupdf as fitz
 import psycopg
 from fastapi.testclient import TestClient
 from google.genai.errors import APIError
+from httpx2 import ReadTimeout
 
 from app.core.config import settings
+from app.core.upload_limit import MAX_UPLOAD_BODY_BYTES
 from app.main import app
-from app.services.embeddings import GeminiResponseError
 from app.services.rag_engine import CitationRef, FaithfulnessEvalSchema, GeneratedAnswerSchema
 
 
@@ -81,7 +82,7 @@ class WorkspacePipelineTest(unittest.TestCase):
                 self.assertEqual(answer["answer_mode"], "generated")
                 self.assertEqual(answer["citations"], [generated.citations[0].model_dump()])
                 self.assertEqual(answer["retrieved_chunks"][0]["content"], sentence)
-                with patch("app.services.rag_engine.embed_query", side_effect=GeminiResponseError()):
+                with patch("app.services.rag_engine.embed_query", side_effect=ReadTimeout("synthetic timeout")):
                     fallback = client.post("/api/v1/chat/query", headers=owner, json=body).json()
                     self.assertEqual(fallback["answer_mode"], "passages")
                     self.assertEqual(fallback["citations"][0]["quote"], sentence)
@@ -91,6 +92,46 @@ class WorkspacePipelineTest(unittest.TestCase):
                     self.assertFalse(conn.execute(
                         "SELECT 1 FROM public.document_chunks WHERE document_id = %s", (document_id,)
                     ).fetchone())
+
+    def test_upload_body_limit_and_validation_redaction(self):
+        client = self.client
+        malformed = "synthetic-invalid-secret"
+        invalid = client.get("/api/v1/documents", headers={"X-Workspace-Key": malformed})
+        self.assertEqual(invalid.status_code, 422)
+        self.assertNotIn(malformed, invalid.text)
+        response = client.post(
+            "/api/v1/documents/upload",
+            headers={"X-Workspace-Key": "a" * 64, "Content-Length": str(MAX_UPLOAD_BODY_BYTES + 1)},
+            files={"file": ("sample.pdf", b"invalid", "application/pdf")},
+        )
+        self.assertEqual(response.status_code, 413, response.text)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        with patch("app.core.upload_limit.MAX_UPLOAD_BODY_BYTES", 256):
+            multipart = (
+                b"--fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.pdf\"\r\n\r\n"
+                + b"A" * 256 + b"\r\n--fixture--\r\n"
+            )
+            streamed = client.post(
+                "/api/v1/documents/upload",
+                headers={
+                    "X-Workspace-Key": "a" * 64,
+                    "Content-Type": "multipart/form-data; boundary=fixture",
+                },
+                content=iter((multipart[:180], multipart[180:])),
+            )
+            self.assertEqual(streamed.status_code, 413, streamed.text)
+
+    def test_cors_is_restricted_to_configured_origin(self):
+        origin = settings.FRONTEND_URL.split(",")[0].strip().rstrip("/")
+        headers = {"Origin": origin, "Access-Control-Request-Method": "POST",
+                   "Access-Control-Request-Headers": "x-workspace-key, content-type"}
+        path = "/api/v1/documents/upload"
+        accepted = self.client.options(path, headers=headers)
+        self.assertEqual(accepted.status_code, 200)
+        self.assertEqual(accepted.headers["Access-Control-Allow-Origin"], origin)
+        rejected = self.client.options(path, headers={**headers, "Origin": "https://untrusted.example"})
+        self.assertEqual(rejected.status_code, 400)
+        self.assertNotIn("Access-Control-Allow-Origin", rejected.headers)
 
     def test_pdf_indexing_and_search_when_gemini_is_unavailable(self):
         client = self.client

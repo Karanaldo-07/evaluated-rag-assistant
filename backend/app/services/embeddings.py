@@ -2,6 +2,7 @@ import math
 import logging
 from typing import List
 import httpx
+from httpx2 import TransportError as SDKTransportError
 from google import genai
 from google.genai import types
 from google.genai.errors import APIError
@@ -9,7 +10,8 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 client = genai.Client(
-    api_key=settings.GEMINI_API_KEY, http_options=types.HttpOptions(timeout=12_000),
+    api_key=settings.GEMINI_API_KEY,
+    http_options=types.HttpOptions(timeout=12_000, retry_options=types.HttpRetryOptions(attempts=1)),
 ) if settings.GEMINI_API_KEY else None
 EMBEDDING_MODEL = "gemini-embedding-001"
 EMBEDDING_DIM = 768
@@ -19,7 +21,8 @@ class GeminiResponseError(RuntimeError):
     pass
 
 
-GEMINI_ERRORS = (APIError, httpx.TransportError, GeminiResponseError)
+TRANSPORT_ERRORS = (httpx.TransportError, SDKTransportError)
+GEMINI_ERRORS = (APIError, *TRANSPORT_ERRORS, GeminiResponseError)
 
 
 def gemini_models():
@@ -29,7 +32,7 @@ def gemini_models():
 
 
 def _gemini_failure_reason(error: Exception) -> str:
-    if isinstance(error, httpx.TransportError):
+    if isinstance(error, TRANSPORT_ERRORS):
         return "TRANSPORT_ERROR"
     if not isinstance(error, APIError):
         return "KEY_MISSING" if client is None else "NO_USABLE_RESPONSE"

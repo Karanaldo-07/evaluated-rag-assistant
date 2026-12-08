@@ -1,7 +1,7 @@
 import re
 from typing import Any
 
-import fitz
+import pymupdf as fitz
 
 MAX_PAGES = 120
 MAX_CHUNKS = 400

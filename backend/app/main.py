@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from psycopg import Error, connect
@@ -11,6 +12,7 @@ from psycopg_pool import PoolTimeout
 from google.genai.errors import APIError
 from app.core.config import settings
 from app.core.database import pool, get_db_conn
+from app.core.upload_limit import UploadRequestLimit
 from app.api.routes import router as api_router
 
 logger = logging.getLogger(__name__)
@@ -32,7 +34,11 @@ def migrate_database():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if settings.AUTO_MIGRATE:
-        await run_in_threadpool(migrate_database)
+        try:
+            await run_in_threadpool(migrate_database)
+        except Error as error:
+            logger.error("Database startup migration failed (%s, SQLSTATE=%s)", type(error).__name__, error.sqlstate)
+            raise RuntimeError("Database startup migration failed. Check connectivity and migration permissions.") from None
     pool.open()
     try:
         yield
@@ -46,6 +52,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(UploadRequestLimit)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip().rstrip("/") for origin in settings.FRONTEND_URL.split(",") if origin.strip()],
@@ -79,8 +86,15 @@ def health_check():
             """)
             conn.execute("SELECT * FROM public.verirag_keyword_chunks(NULL::uuid, '', 1, NULL::text) LIMIT 0")
         return {"status": "healthy", "database": "ready", "keyword_search": "ready"}
-    except (Error, PoolTimeout):
+    except (Error, PoolTimeout) as error:
+        logger.warning("Database readiness check failed (%s, SQLSTATE=%s)", type(error).__name__, getattr(error, "sqlstate", None))
         return JSONResponse({"status": "unavailable", "database": "not ready"}, status_code=503)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request: Request, error: RequestValidationError):
+    details = [{key: issue[key] for key in ("loc", "msg", "type")} for issue in error.errors()]
+    return JSONResponse({"detail": details}, status_code=422)
 
 
 @app.exception_handler(Error)

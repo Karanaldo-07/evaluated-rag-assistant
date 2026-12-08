@@ -283,16 +283,31 @@ def run_evaluated_rag(document_id: str, query: str, top_k: int, workspace: str) 
         generation_done = time.perf_counter()
 
     if generated:
-        answer = generated.answer
-        citations = _verified_citations(generated, chunks)
-        is_answerable = generated.is_answerable
-        try:
-            evaluation, eval_model = evaluate_faithfulness(answer, chunks)
-            model = f"gen:{model} | eval:{eval_model}"
-            verdict = evaluation.verdict
-        except GEMINI_ERRORS as error:
-            log_gemini_failure("claim evaluation", error)
-            verdict = "AI claim evaluation was unavailable for this answer."
+        model = f"gen:{model}"
+        citations = _verified_citations(generated, chunks) if generated.is_answerable else []
+        pages = {str(citation["page_number"]) for citation in citations}
+        answer = re.sub(
+            r"\[page\s+(\d+)\]",
+            lambda mention: mention[0] if mention[1].lstrip("0") in pages else "",
+            generated.answer,
+            flags=re.IGNORECASE,
+        ).strip()
+        is_answerable = bool(citations and answer)
+        if not is_answerable:
+            answer = "I could not find enough verified evidence in this PDF to answer that question."
+            citations = []
+            verdict = "No supported answer was available to evaluate."
+        else:
+            try:
+                evaluation, eval_model = evaluate_faithfulness(answer, chunks)
+                model = f"{model} | eval:{eval_model}"
+                verdict = evaluation.verdict
+                if evaluation.supported_claims > evaluation.total_claims:
+                    evaluation = None
+                    verdict = "Claim evaluation returned inconsistent counts. No score is available."
+            except GEMINI_ERRORS as error:
+                log_gemini_failure("claim evaluation", error)
+                verdict = "AI claim evaluation was unavailable for this answer."
     elif search_mode in ("keyword", "overview"):
         answer_mode = "overview" if search_mode == "overview" else "passages"
         answer, citations = _passage_result(chunks, overview=search_mode == "overview")
@@ -305,7 +320,7 @@ def run_evaluated_rag(document_id: str, query: str, top_k: int, workspace: str) 
 
     finished = time.perf_counter()
     total_claims = evaluation.total_claims if evaluation else 0
-    supported_claims = min(evaluation.supported_claims, total_claims) if evaluation else 0
+    supported_claims = evaluation.supported_claims if evaluation else 0
     return {
         "answer": answer,
         "answer_mode": answer_mode,

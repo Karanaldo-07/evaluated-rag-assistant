@@ -2,17 +2,17 @@ from hashlib import sha256
 from typing import Annotated
 from uuid import UUID
 
-import fitz
+import pymupdf as fitz
 from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
 from pydantic import BaseModel, Field, StringConstraints
 
 from app.core.database import get_db_conn
+from app.core.upload_limit import MAX_PDF_BYTES
 from app.services.embeddings import GEMINI_ERRORS, embed_documents, log_gemini_failure
 from app.services.pdf_processor import PdfLimitError, extract_and_chunk_pdf
 from app.services.rag_engine import retrieve_hybrid_chunks, run_evaluated_rag
 
 router = APIRouter(prefix="/api/v1", tags=["RAG Pipeline"])
-MAX_PDF_BYTES = 15 * 1024 * 1024
 
 
 def workspace_hash(
