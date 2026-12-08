@@ -1,4 +1,5 @@
 import random
+import re
 import time
 from typing import List, Dict, Any, Type, TypeVar
 from fastapi import HTTPException
@@ -104,8 +105,44 @@ def _search_chunks(document_id: str, query: str, top_k: int, workspace: str, vec
     ]
 
 
+def _overview_chunks(document_id: str, workspace: str, top_k: int) -> List[Dict[str, Any]]:
+    with get_db_conn() as conn:
+        rows = conn.execute(
+            """
+            WITH page_openings AS (
+                SELECT DISTINCT ON (c.page_number) c.id, c.page_number, c.chunk_index, c.content
+                FROM public.document_chunks AS c
+                JOIN public.documents AS d ON d.id = c.document_id
+                WHERE d.id = %s AND d.workspace_hash = %s
+                ORDER BY c.page_number, c.chunk_index, c.id
+            ), numbered AS (
+                SELECT *, row_number() OVER (ORDER BY page_number) AS position, count(*) OVER () AS pages
+                FROM page_openings
+            )
+            SELECT id, page_number, chunk_index, content
+            FROM numbered
+            WHERE position IN (1, (pages + 1) / 2, pages)
+            ORDER BY position
+            LIMIT %s
+            """,
+            (document_id, workspace, top_k),
+        ).fetchall()
+    return [
+        {"chunk_id": str(row[0]), "page_number": row[1], "chunk_index": row[2], "content": row[3], "rrf_score": 0.0}
+        for row in rows
+    ]
+
+
+def _fallback_chunks(
+    document_id: str, query: str, top_k: int, workspace: str, overview: bool,
+) -> tuple[List[Dict[str, Any]], str]:
+    if overview:
+        return _overview_chunks(document_id, workspace, top_k), "overview"
+    return _search_chunks(document_id, query, top_k, workspace), "keyword"
+
+
 def retrieve_hybrid_chunks(
-    document_id: str, query: str, top_k: int, workspace: str,
+    document_id: str, query: str, top_k: int, workspace: str, *, overview: bool = False,
 ) -> tuple[List[Dict[str, Any]], str]:
     with get_db_conn() as conn:
         document = conn.execute(
@@ -126,7 +163,7 @@ def retrieve_hybrid_chunks(
             log_gemini_failure("query embedding", error)
         else:
             return _search_chunks(document_id, query, top_k, workspace, vector), "hybrid"
-    return _search_chunks(document_id, query, top_k, workspace), "keyword"
+    return _fallback_chunks(document_id, query, top_k, workspace, overview)
 
 
 def generate_grounded_answer(query: str, chunks: List[Dict[str, Any]]) -> tuple[GeneratedAnswerSchema, str]:
@@ -195,7 +232,7 @@ def _verified_citations(generated: GeneratedAnswerSchema, chunks: List[Dict[str,
     return citations
 
 
-def _passage_result(chunks: List[Dict[str, Any]]) -> tuple[str, list[dict]]:
+def _passage_result(chunks: List[Dict[str, Any]], *, overview: bool = False) -> tuple[str, list[dict]]:
     citations = []
     seen = set()
     for chunk in chunks:
@@ -210,16 +247,24 @@ def _passage_result(chunks: List[Dict[str, Any]]) -> tuple[str, list[dict]]:
         })
         if len(citations) == 3:
             break
-    answer = (
-        "These passages contain terms from your question."
-        if citations else "No passages matched your search. Try a specific term from the document."
-    )
+    if overview:
+        answer = "Here are excerpts from across the indexed pages." if citations else "No readable text was available for an overview."
+    elif citations:
+        answer = "These passages contain terms from your question."
+    else:
+        answer = "No passages matched your search. Try a specific term from the document."
     return answer, citations
 
 
 def run_evaluated_rag(document_id: str, query: str, top_k: int, workspace: str) -> Dict[str, Any]:
     started = time.perf_counter()
-    chunks, search_mode = retrieve_hybrid_chunks(document_id, query, top_k, workspace)
+    normalized = " ".join(query.casefold().split()).rstrip(".!?")
+    overview = bool(re.fullmatch(
+        r"(?:please )?(?:summari[sz]e(?: (?:this|the) (?:pdf|document)| the key points)?"
+        r"|(?:summary|overview)(?: of (?:this|the) (?:pdf|document))?)",
+        normalized,
+    ))
+    chunks, search_mode = retrieve_hybrid_chunks(document_id, query, top_k, workspace, overview=overview)
     retrieval_done = time.perf_counter()
     generation_done = retrieval_done
     generated = evaluation = None
@@ -232,8 +277,7 @@ def run_evaluated_rag(document_id: str, query: str, top_k: int, workspace: str) 
             generated, model = generate_grounded_answer(query, chunks)
         except GEMINI_ERRORS as error:
             log_gemini_failure("answer generation", error)
-            chunks = _search_chunks(document_id, query, top_k, workspace)
-            search_mode = "keyword"
+            chunks, search_mode = _fallback_chunks(document_id, query, top_k, workspace, overview)
         generation_done = time.perf_counter()
 
     if generated:
@@ -247,11 +291,11 @@ def run_evaluated_rag(document_id: str, query: str, top_k: int, workspace: str) 
         except GEMINI_ERRORS as error:
             log_gemini_failure("claim evaluation", error)
             verdict = "AI claim evaluation was unavailable for this answer."
-    elif search_mode == "keyword":
-        answer_mode = "passages"
-        answer, citations = _passage_result(chunks)
+    elif search_mode in ("keyword", "overview"):
+        answer_mode = "overview" if search_mode == "overview" else "passages"
+        answer, citations = _passage_result(chunks, overview=search_mode == "overview")
         is_answerable = False
-        verdict = "Keyword search returned verbatim excerpts. AI claim evaluation was skipped."
+        verdict = "AI claim evaluation is unavailable in this mode."
     else:
         answer = "No relevant text sections were found in this document for your query."
         citations = []

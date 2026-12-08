@@ -97,7 +97,14 @@ class WorkspacePipelineTest(unittest.TestCase):
         other = {"X-Workspace-Key": "d" * 64}
         sentence = "The audit report must be filed within three business days."
         with fitz.open() as pdf:
-            pdf.new_page().insert_text((72, 72), sentence)
+            for passage in [
+                sentence,
+                "The office opens at eight.",
+                "Team members verify the register.",
+                "Records are retained for one year.",
+                "Contact the operations team for help.",
+            ]:
+                pdf.new_page().insert_text((72, 72), passage)
             file_bytes = pdf.tobytes()
         with (
             patch("app.api.routes.embed_documents", side_effect=GeminiResponseError()),
@@ -125,6 +132,14 @@ class WorkspacePipelineTest(unittest.TestCase):
                 self.assertEqual(result["citations"], [{"page_number": 1, "chunk_index": 0, "quote": sentence}])
                 response = client.post(path, headers=owner, json={"document_id": doc_id, "query": "unicorn"})
                 self.assertEqual(response.json()["citations"], [])
+                summary = {"document_id": doc_id, "query": "Summarize!"}
+                self.assertEqual(client.post(path, headers=other, json=summary).status_code, 404)
+                response = client.post(path, headers=owner, json=summary)
+                self.assertEqual(response.status_code, 200, response.text)
+                overview = response.json()
+                self.assertEqual(overview["answer_mode"], "overview")
+                self.assertEqual([citation["page_number"] for citation in overview["citations"]], [1, 3, 5])
+                self.assertIsNone(overview["evaluation"]["faithfulness_score"])
                 embed.assert_not_called()
                 generate.assert_not_called()
             finally:

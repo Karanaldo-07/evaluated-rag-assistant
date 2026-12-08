@@ -37,7 +37,8 @@ export default function Workspace() {
   const active = documents.find((document) => document.id === selected);
   const answer = isDemo ? demoAnswer?.answer : result?.answer;
   const score = result?.evaluation.faithfulness_score;
-  const showingPassages = result?.answer_mode === "passages";
+  const showingOverview = result?.answer_mode === "overview";
+  const showingPassages = showingOverview || result?.answer_mode === "passages";
 
   useEffect(() => {
     if (!hasDocumentApi) return;
@@ -282,7 +283,14 @@ export default function Workspace() {
                     </button>
                   </form>
                   {active?.index_mode === "keyword" ? (
-                    <p className="prompt-label">Keyword search shows matching text and page numbers.</p>
+                    <>
+                      <p className="prompt-label">Search for terms in your PDF or view a cited overview.</p>
+                      <div className="prompts">
+                        <button type="button" disabled={Boolean(busy)} onClick={() => ask("Summarize this PDF")}>
+                          <BookOpen size={14} /> Show document overview
+                        </button>
+                      </div>
+                    </>
                   ) : <div className="prompts">
                     {livePrompts.map((prompt) => <button type="button" disabled={Boolean(busy)} key={prompt}
                       onClick={() => ask(prompt)}><Plus size={14} />{prompt}</button>)}
@@ -292,11 +300,15 @@ export default function Workspace() {
 
               {error && <p role="alert" className="error">{error}</p>}
               {busy === "asking" ? (
-                <div className="answer-empty" role="status"><LoaderCircle className="spin" size={25} /><strong>Looking for evidence…</strong><p>Searching the PDF and checking the answer.</p></div>
+                <div className="answer-empty" role="status"><LoaderCircle className="spin" size={25} /><strong>Looking for evidence…</strong>
+                  <p>{active?.index_mode === "keyword" ? "Finding passages in the PDF." : "Searching the PDF and checking the answer."}</p>
+                </div>
               ) : answer ? (
                 <div className="response">
                   <div className="question"><CircleHelp size={17} /> {askedQuestion}</div>
-                  <h3 ref={answerHeading} tabIndex={-1}>{isDemo ? "Sample answer" : showingPassages ? "Matching passages" : "Answer"}</h3>
+                  <h3 ref={answerHeading} tabIndex={-1}>
+                    {isDemo ? "Sample answer" : showingOverview ? "Document overview" : showingPassages ? "Matching passages" : "Answer"}
+                  </h3>
                   <p className="answer-text">{answer}</p>
                   {demoAnswer?.quote && (
                     <div className="citation"><span>Page {demoAnswer.page}</span><blockquote>“{demoAnswer.quote}”</blockquote></div>
@@ -318,7 +330,7 @@ export default function Workspace() {
                           <span>Page {citation.page_number}</span><blockquote>“{citation.quote}”</blockquote>
                         </div>
                       ))}
-                      {result.retrieved_chunks.length > 0 && (
+                      {!showingOverview && result.retrieved_chunks.length > 0 && (
                         <details className="retrieval">
                           <summary>Retrieved passages ({result.retrieved_chunks.length}) <ChevronDown size={17} /></summary>
                           {result.metrics.model_used !== "none" && <p className="response-note">{result.metrics.model_used}</p>}

@@ -43,7 +43,7 @@ export interface RetrievedChunk {
 
 export interface RagQueryResponse {
   answer: string;
-  answer_mode?: "generated" | "passages";
+  answer_mode?: "generated" | "passages" | "overview";
   is_answerable: boolean;
   citations: CitationRef[];
   retrieved_chunks: RetrievedChunk[];
