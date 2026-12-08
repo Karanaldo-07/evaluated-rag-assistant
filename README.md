@@ -32,6 +32,18 @@ Use Node.js 22 and Python 3.10 or newer. The backend requires PostgreSQL with pg
 
 Verify that the Render health check returns HTTP 200 and database status `ready`. Then open the Vercel site, try a sample question, upload a non-sensitive searchable PDF, ask a question with a known answer, check the cited page, and delete the test document. Check that a second browser profile starts with an empty personal library.
 
+For the existing public deployment, set these production values:
+
+```dotenv
+# Vercel
+NEXT_PUBLIC_API_URL=https://verirag-api-ivey.onrender.com
+
+# Render
+FRONTEND_URL=https://evaluated-rag-assistant.vercel.app
+```
+
+Redeploy Vercel after changing its public URL setting. The browser checks `GET /health` and then `GET /api/v1/documents` before enabling uploads. The connection flow retries transient failures using three attempt budgets of 15, 25, and 45 seconds, with 2- and 5-second pauses. Uploads have a separate 120-second timeout and require manual retry to avoid duplicate indexing. On a [Render Free instance](https://render.com/docs/free#spinning-down-on-idle), allow time for the first request after an idle period to wake up the API.
+
 ## How it works
 
 - PyMuPDF extracts selectable text and creates overlapping passages with page numbers. The API accepts PDFs up to 15 MB, 120 pages, and 400 passages. Image-only and password-protected files require conversion first.

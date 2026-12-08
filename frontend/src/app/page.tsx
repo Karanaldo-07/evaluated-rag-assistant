@@ -29,6 +29,7 @@ export default function Workspace() {
   const [askedQuestion, setAskedQuestion] = useState("");
   const [busy, setBusy] = useState<"asking" | "uploading" | "deleting" | null>(null);
   const [connection, setConnection] = useState<"loading" | "ready" | "offline">(hasDocumentApi ? "loading" : "offline");
+  const [connectionError, setConnectionError] = useState("");
   const [error, setError] = useState("");
   const [dragging, setDragging] = useState(false);
 
@@ -47,7 +48,11 @@ export default function Workspace() {
         setDocuments(items);
         setConnection("ready");
       },
-      () => { if (active) setConnection("offline"); },
+      (error: unknown) => {
+        if (!active) return;
+        setConnectionError(message(error));
+        setConnection("offline");
+      },
     );
     return () => { active = false; };
   }, []);
@@ -78,13 +83,13 @@ export default function Workspace() {
 
   async function reconnect() {
     setConnection("loading");
-    setError("");
+    setConnectionError("");
     try {
       setDocuments(await fetchDocuments());
       setConnection("ready");
     } catch (error) {
       setConnection("offline");
-      setError(message(error));
+      setConnectionError(message(error));
     }
   }
 
@@ -213,9 +218,10 @@ export default function Workspace() {
             <div className="connection" role="status">
               <span className={`status-dot ${connection === "ready" ? "ready" : ""}`} />
               {connection === "ready" ? "Uploads are scoped to this browser."
-                : connection === "loading" ? "Connecting to the document service…"
-                  : "Uploads are currently unavailable."}
+                : connection === "loading" ? "Connecting to the document service. Startup can take about a minute."
+                  : hasDocumentApi ? "Uploads are currently unavailable." : "PDF uploads are disabled on this deployment."}
               {connection === "offline" && hasDocumentApi && <button onClick={reconnect}>Retry</button>}
+              {connection === "offline" && connectionError && <span>{connectionError}</span>}
             </div>
 
             <div className="library-label">Sample document</div>
